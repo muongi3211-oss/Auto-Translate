@@ -1,19 +1,15 @@
 import os
 import re
 import json
-import time
 import glob
-import urllib.request
-import urllib.parse
-import urllib.error
 import xml.etree.ElementTree as ET
+import argostranslate.package
+import argostranslate.translate
 from PIL import Image
 
 RAW_DIR = "raw_strings"
 SOURCE_DIR = "HyperOS_VietHoa_Source"
 CACHE_FILE = "translation_cache.json"
-CHUNK_SIZE = 40          # Gộp 40 dòng vào 1 request duy nhất
-REQUEST_DELAY = 0.65     # Giới hạn ~1.5 request/giây (an toàn dưới mức 5 req/s của Google)
 
 PLACEHOLDER_RE = re.compile(r'(%(\d+\$)?[-+# 0,(]*\d*(\.\d+)?[a-zA-Z]|\\n|\\t)')
 
@@ -21,6 +17,32 @@ SKIP_PREFIXES = (
     "abc_", "m3_", "material_", "androidx_", "common_google_play_services_",
     "exo_", "firebase_", "gms_", "wallet_", "cast_", "place_", "suw_"
 )
+
+
+def setup_offline_translator():
+    """Tải và nạp mô hình dịch ngoại tuyến Anh -> Việt (Argos Translate)."""
+    installed = argostranslate.translate.get_installed_languages()
+    en_lang = next((l for l in installed if l.code == "en"), None)
+    vi_lang = next((l for l in installed if l.code == "vi"), None)
+    if en_lang and vi_lang:
+        trans = en_lang.get_translation(vi_lang)
+        if trans:
+            print("Đã nạp mô hình dịch Anh -> Việt từ bộ nhớ đệm.")
+            return trans
+
+    print("Đang tải gói mô hình dịch ngoại tuyến Anh -> Việt...")
+    argostranslate.package.update_package_index()
+    available = argostranslate.package.get_available_packages()
+    pkg = next((p for p in available if p.from_code == "en" and p.to_code == "vi"), None)
+    if not pkg:
+        raise RuntimeError("Không tìm thấy gói ngôn ngữ en -> vi trên Argos Translate.")
+
+    argostranslate.package.install_from_path(pkg.download())
+    installed = argostranslate.translate.get_installed_languages()
+    en_lang = next(l for l in installed if l.code == "en")
+    vi_lang = next(l for l in installed if l.code == "vi")
+    print("Cài đặt mô hình dịch ngoại tuyến hoàn tất.")
+    return en_lang.get_translation(vi_lang)
 
 
 def load_cache():
@@ -52,17 +74,19 @@ def protect_placeholders(text):
 
     def _repl(match):
         tokens.append(match.group(0))
-        return f"[[V{len(tokens) - 1}]]"
+        return f"XZ{len(tokens) - 1}ZX"
 
-    protected = PLACEHOLDER_RE.sub(_repl, text)
-    # Đảm bảo mỗi mục chỉ nằm trên 1 dòng duy nhất khi gộp nhóm
-    protected = re.sub(r'[\r\n]+', ' ', protected).strip()
-    return protected, tokens
+    return PLACEHOLDER_RE.sub(_repl, text), tokens
 
 
-def restore_placeholders(text, tokens):
+def restore_placeholders(text, tokens, fallback_orig):
     for idx, tok in enumerate(tokens):
-        text = re.sub(rf'\[\[\s*[Vv]\s*{idx}\s*\]\]', lambda _: tok, text)
+        pattern = rf'XZ\s*{idx}\s*ZX'
+        if not re.search(pattern, text, flags=re.IGNORECASE):
+            # Nếu mô hình dịch làm mất biến định dạng, giữ nguyên bản gốc để tránh lỗi hệ thống
+            return re.sub(r"(?<!\\)'", r"\'", fallback_orig)
+        text = re.sub(pattern, lambda _: tok, text, flags=re.IGNORECASE)
+
     text = re.sub(r"(?<!\\)'", r"\'", text)
     return text
 
@@ -85,65 +109,14 @@ def should_skip(elem, name, text):
     return False
 
 
-def call_google_gtx(joined_text):
-    """Gửi 1 yêu cầu HTTP POST duy nhất chứa toàn bộ cụm văn bản."""
-    url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=vi&dt=t"
-    data = urllib.parse.urlencode({"q": joined_text}).encode("utf-8")
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
-    }
-
-    for attempt in range(4):
-        try:
-            req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                raw_json = resp.read().decode("utf-8")
-                parsed = json.loads(raw_json)
-                return "".join(seg[0] for seg in parsed[0] if seg and seg[0])
-        except urllib.error.HTTPError as e:
-            if e.code == 429:
-                wait_sec = 5 * (attempt + 1)
-                print(f"Chạm giới hạn tốc độ (429), tạm nghỉ {wait_sec}s...")
-                time.sleep(wait_sec)
-            else:
-                time.sleep(2)
-        except Exception:
-            time.sleep(2)
-    return None
-
-
-def translate_lines_safe(lines):
-    """Dịch danh sách dòng và tự động chia đôi nếu số dòng trả về bị lệch."""
-    if not lines:
-        return []
-
-    joined = "\n".join(lines)
-    translated_blob = call_google_gtx(joined)
-    time.sleep(REQUEST_DELAY)
-
-    if translated_blob is not None:
-        out_lines = translated_blob.split("\n")
-        if len(out_lines) == len(lines) + 1 and out_lines[-1] == "":
-            out_lines.pop()
-        if len(out_lines) == len(lines):
-            return out_lines
-
-    # Nếu Google gộp/tách nhầm dòng, chia đôi cụm để bảo toàn 100% thứ tự khóa XML
-    if len(lines) > 1:
-        mid = len(lines) // 2
-        return translate_lines_safe(lines[:mid]) + translate_lines_safe(lines[mid:])
-
-    return [translated_blob.replace("\n", " ") if translated_blob else lines[0]]
-
-
-def process_package(pkg_name, input_xml, cache):
+def process_package(pkg_name, input_xml, cache, translator):
     print(f"\n--- Đang xử lý gói: {pkg_name} ---")
     tree = ET.parse(input_xml)
     root = tree.getroot()
 
     parsed_items = []
-    uncached_map = {}
+    uncached_keys = []
+    seen_uncached = set()
 
     for elem in root.findall("string"):
         name = elem.get("name")
@@ -156,31 +129,24 @@ def process_package(pkg_name, input_xml, cache):
         clean_text = raw_text.replace(r"\'", "'").replace(r'\"', '"')
         parsed_items.append((name, clean_text))
 
-        if clean_text not in cache and clean_text not in uncached_map:
-            protected, tokens = protect_placeholders(clean_text)
-            uncached_map[clean_text] = (protected, tokens)
+        if clean_text not in cache and clean_text not in seen_uncached:
+            seen_uncached.add(clean_text)
+            uncached_keys.append(clean_text)
 
-    uncached_keys = list(uncached_map.keys())
-    print(
-        f"Chuỗi hợp lệ: {len(parsed_items)} | "
-        f"Dịch mới: {len(uncached_keys)} | "
-        f"Từ cache: {len(parsed_items) - len(uncached_keys)}"
-    )
+    total_new = len(uncached_keys)
+    print(f"Chuỗi hợp lệ: {len(parsed_items)} | Cần dịch mới: {total_new}")
 
-    for i in range(0, len(uncached_keys), CHUNK_SIZE):
-        batch_keys = uncached_keys[i:i + CHUNK_SIZE]
-        protected_lines = [uncached_map[k][0] for k in batch_keys]
+    for idx, orig_text in enumerate(uncached_keys, start=1):
+        protected, tokens = protect_placeholders(orig_text)
+        try:
+            vi_raw = translator.translate(protected)
+        except Exception:
+            vi_raw = protected
 
-        translated_lines = translate_lines_safe(protected_lines)
+        cache[orig_text] = restore_placeholders(vi_raw, tokens, orig_text)
 
-        for orig_key, vi_raw in zip(batch_keys, translated_lines):
-            protected_orig, tokens = uncached_map[orig_key]
-            text_to_restore = vi_raw.strip() if vi_raw and vi_raw.strip() else protected_orig
-            cache[orig_key] = restore_placeholders(text_to_restore, tokens)
-
-        done = min(i + CHUNK_SIZE, len(uncached_keys))
-        if done % (CHUNK_SIZE * 5) == 0 or done == len(uncached_keys):
-            print(f"Tiến độ {pkg_name}: {done}/{len(uncached_keys)}")
+        if idx % 1000 == 0 or idx == total_new:
+            print(f"Tiến độ {pkg_name}: {idx}/{total_new}")
 
     out_root = ET.Element("MIUI_Theme_Values")
     for name, clean_text in parsed_items:
@@ -201,6 +167,7 @@ def process_package(pkg_name, input_xml, cache):
 
 def main():
     ensure_preview_image()
+    translator = setup_offline_translator()
     cache = load_cache()
 
     xml_files = glob.glob(os.path.join(RAW_DIR, "*", "strings.xml"))
@@ -209,7 +176,7 @@ def main():
 
     for xml_path in sorted(xml_files):
         pkg_name = os.path.basename(os.path.dirname(xml_path))
-        process_package(pkg_name, xml_path, cache)
+        process_package(pkg_name, xml_path, cache, translator)
         save_cache(cache)
 
 
