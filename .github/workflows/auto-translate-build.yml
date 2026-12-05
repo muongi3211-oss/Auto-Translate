@@ -14,7 +14,7 @@ on:
 jobs:
   translate-and-pack:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -25,18 +25,20 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Cache translation database
+      - name: Cache Argos model and translation database
         uses: actions/cache@v4
         with:
-          path: translation_cache.json
-          key: hyperos-vi-cache-${{ hashFiles('raw_strings/**/strings.xml') }}
+          path: |
+            translation_cache.json
+            ~/.local/share/argos-translate
+          key: hyperos-argos-vi-${{ hashFiles('raw_strings/**/strings.xml') }}
           restore-keys: |
-            hyperos-vi-cache-
+            hyperos-argos-vi-
 
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install deep-translator pillow
+          pip install argostranslate pillow
 
       - name: Translate strings.xml to theme_values.xml
         run: python -u translate_all.py
