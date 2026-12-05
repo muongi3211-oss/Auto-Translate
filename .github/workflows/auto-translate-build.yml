@@ -8,11 +8,13 @@ on:
       - 'HyperOS_VietHoa_Source/description.xml'
       - 'translate_all.py'
       - 'build_mtz.py'
+      - '.github/workflows/auto-translate-build.yml'
   workflow_dispatch:
 
 jobs:
   translate-and-pack:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
 
     steps:
       - name: Checkout repository
@@ -37,10 +39,10 @@ jobs:
           pip install deep-translator pillow
 
       - name: Translate strings.xml to theme_values.xml
-        run: python translate_all.py
+        run: python -u translate_all.py
 
       - name: Package .mtz theme
-        run: python build_mtz.py
+        run: python -u build_mtz.py
 
       - name: Upload .mtz artifact
         uses: actions/upload-artifact@v4
