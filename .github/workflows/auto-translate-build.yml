@@ -1,0 +1,72 @@
+name: Decompile, Translate & Build HyperOS Theme (.mtz)
+
+on:
+  push:
+    branches: [ "main", "master" ]
+    paths:
+      - 'raw_apks/**'
+      - 'HyperOS_VietHoa_Source/description.xml'
+      - 'translate_all.py'
+      - 'build_mtz.py'
+  workflow_dispatch:
+
+jobs:
+  build-theme:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Tải mã nguồn từ Repository
+        uses: actions/checkout@v4
+
+      - name: Cài đặt Java và Apktool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y default-jre wget
+          wget -q https://raw.githubusercontent.com/iBotPeaches/Apktool/master/scripts/linux/apktool -O /usr/local/bin/apktool
+          wget -q https://bitbucket.org/iBotPeaches/apktool/downloads/apktool_2.9.3.jar -O /usr/local/bin/apktool.jar
+          sudo chmod +x /usr/local/bin/apktool /usr/local/bin/apktool.jar
+
+      - name: Giải mã các file APK lấy strings.xml
+        run: |
+          mkdir -p raw_strings
+          for apk in raw_apks/*.apk; do
+            pkg=$(basename "$apk" .apk)
+            echo "Đang giải mã $pkg..."
+            apktool d -f -s "$apk" -o "tmp_$pkg"
+            if [ -f "tmp_$pkg/res/values/strings.xml" ]; then
+              mkdir -p "raw_strings/$pkg"
+              cp "tmp_$pkg/res/values/strings.xml" "raw_strings/$pkg/strings.xml"
+            fi
+            rm -rf "tmp_$pkg"
+          done
+
+      - name: Cài đặt Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Khôi phục bộ nhớ đệm bản dịch (Cache)
+        uses: actions/cache@v4
+        with:
+          path: translation_cache.json
+          key: hyperos-vi-cache-${{ hashFiles('raw_strings/**/strings.xml') }}
+          restore-keys: |
+            hyperos-vi-cache-
+
+      - name: Cài đặt thư viện dịch và xử lý ảnh
+        run: |
+          pip install --upgrade pip
+          pip install deep-translator pillow
+
+      - name: Dịch tự động toàn bộ strings.xml sang theme_values.xml
+        run: python translate_all.py
+
+      - name: Đóng gói thành file .mtz chuẩn Xiaomi
+        run: python build_mtz.py
+
+      - name: Xuất file .mtz ra Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: HyperOS-VietHoa-Theme
+          path: HyperOS_VietHoa_v1.mtz
+          if-no-files-found: error
