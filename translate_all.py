@@ -3,17 +3,24 @@ import re
 import json
 import time
 import glob
+import urllib.request
+import urllib.parse
+import urllib.error
 import xml.etree.ElementTree as ET
-from deep_translator import GoogleTranslator
 from PIL import Image
 
 RAW_DIR = "raw_strings"
 SOURCE_DIR = "HyperOS_VietHoa_Source"
 CACHE_FILE = "translation_cache.json"
-BATCH_SIZE = 35
+CHUNK_SIZE = 40          # Gộp 40 dòng vào 1 request duy nhất
+REQUEST_DELAY = 0.65     # Giới hạn ~1.5 request/giây (an toàn dưới mức 5 req/s của Google)
 
-translator = GoogleTranslator(source="en", target="vi")
 PLACEHOLDER_RE = re.compile(r'(%(\d+\$)?[-+# 0,(]*\d*(\.\d+)?[a-zA-Z]|\\n|\\t)')
+
+SKIP_PREFIXES = (
+    "abc_", "m3_", "material_", "androidx_", "common_google_play_services_",
+    "exo_", "firebase_", "gms_", "wallet_", "cast_", "place_", "suw_"
+)
 
 
 def load_cache():
@@ -38,7 +45,6 @@ def ensure_preview_image():
         os.makedirs(preview_dir, exist_ok=True)
         img = Image.new("RGB", (1080, 2400), color=(24, 24, 28))
         img.save(cover_path, "JPEG", quality=85)
-        print("Đã tạo tự động ảnh preview_cover_0.jpg")
 
 
 def protect_placeholders(text):
@@ -48,7 +54,10 @@ def protect_placeholders(text):
         tokens.append(match.group(0))
         return f"[[V{len(tokens) - 1}]]"
 
-    return PLACEHOLDER_RE.sub(_repl, text), tokens
+    protected = PLACEHOLDER_RE.sub(_repl, text)
+    # Đảm bảo mỗi mục chỉ nằm trên 1 dòng duy nhất khi gộp nhóm
+    protected = re.sub(r'[\r\n]+', ' ', protected).strip()
+    return protected, tokens
 
 
 def restore_placeholders(text, tokens):
@@ -62,14 +71,70 @@ def get_full_text(elem):
     return "".join(elem.itertext()).strip()
 
 
-def should_skip(elem, text):
+def should_skip(elem, name, text):
     if elem.get("translatable") == "false":
         return True
+    if name.startswith(SKIP_PREFIXES):
+        return True
     if not text or text.startswith("@") or text.startswith("http"):
+        return True
+    if len(text) > 250:
         return True
     if not re.search(r"[a-zA-Z]", text):
         return True
     return False
+
+
+def call_google_gtx(joined_text):
+    """Gửi 1 yêu cầu HTTP POST duy nhất chứa toàn bộ cụm văn bản."""
+    url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=vi&dt=t"
+    data = urllib.parse.urlencode({"q": joined_text}).encode("utf-8")
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
+    }
+
+    for attempt in range(4):
+        try:
+            req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw_json = resp.read().decode("utf-8")
+                parsed = json.loads(raw_json)
+                return "".join(seg[0] for seg in parsed[0] if seg and seg[0])
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                wait_sec = 5 * (attempt + 1)
+                print(f"Chạm giới hạn tốc độ (429), tạm nghỉ {wait_sec}s...")
+                time.sleep(wait_sec)
+            else:
+                time.sleep(2)
+        except Exception:
+            time.sleep(2)
+    return None
+
+
+def translate_lines_safe(lines):
+    """Dịch danh sách dòng và tự động chia đôi nếu số dòng trả về bị lệch."""
+    if not lines:
+        return []
+
+    joined = "\n".join(lines)
+    translated_blob = call_google_gtx(joined)
+    time.sleep(REQUEST_DELAY)
+
+    if translated_blob is not None:
+        out_lines = translated_blob.split("\n")
+        if len(out_lines) == len(lines) + 1 and out_lines[-1] == "":
+            out_lines.pop()
+        if len(out_lines) == len(lines):
+            return out_lines
+
+    # Nếu Google gộp/tách nhầm dòng, chia đôi cụm để bảo toàn 100% thứ tự khóa XML
+    if len(lines) > 1:
+        mid = len(lines) // 2
+        return translate_lines_safe(lines[:mid]) + translate_lines_safe(lines[mid:])
+
+    return [translated_blob.replace("\n", " ") if translated_blob else lines[0]]
 
 
 def process_package(pkg_name, input_xml, cache):
@@ -81,12 +146,13 @@ def process_package(pkg_name, input_xml, cache):
     uncached_map = {}
 
     for elem in root.findall("string"):
-        raw_text = get_full_text(elem)
-        if should_skip(elem, raw_text):
-            continue
         name = elem.get("name")
         if not name:
             continue
+        raw_text = get_full_text(elem)
+        if should_skip(elem, name, raw_text):
+            continue
+
         clean_text = raw_text.replace(r"\'", "'").replace(r'\"', '"')
         parsed_items.append((name, clean_text))
 
@@ -96,34 +162,25 @@ def process_package(pkg_name, input_xml, cache):
 
     uncached_keys = list(uncached_map.keys())
     print(
-        f"Tổng chuỗi: {len(parsed_items)} | "
+        f"Chuỗi hợp lệ: {len(parsed_items)} | "
         f"Dịch mới: {len(uncached_keys)} | "
         f"Từ cache: {len(parsed_items) - len(uncached_keys)}"
     )
 
-    for i in range(0, len(uncached_keys), BATCH_SIZE):
-        batch_keys = uncached_keys[i:i + BATCH_SIZE]
-        protected_texts = [uncached_map[k][0] for k in batch_keys]
+    for i in range(0, len(uncached_keys), CHUNK_SIZE):
+        batch_keys = uncached_keys[i:i + CHUNK_SIZE]
+        protected_lines = [uncached_map[k][0] for k in batch_keys]
 
-        translated_list = None
-        for attempt in range(3):
-            try:
-                translated_list = translator.translate_batch(protected_texts)
-                break
-            except Exception as e:
-                print(f"Lỗi mạng (thử lại {attempt + 1}/3): {e}")
-                time.sleep(3 * (attempt + 1))
+        translated_lines = translate_lines_safe(protected_lines)
 
-        if not translated_list:
-            translated_list = protected_texts
-
-        for orig_key, vi_raw in zip(batch_keys, translated_list):
+        for orig_key, vi_raw in zip(batch_keys, translated_lines):
             protected_orig, tokens = uncached_map[orig_key]
-            text_to_restore = vi_raw if vi_raw else protected_orig
+            text_to_restore = vi_raw.strip() if vi_raw and vi_raw.strip() else protected_orig
             cache[orig_key] = restore_placeholders(text_to_restore, tokens)
 
-        print(f"Tiến độ: {min(i + BATCH_SIZE, len(uncached_keys))}/{len(uncached_keys)}")
-        time.sleep(0.4)
+        done = min(i + CHUNK_SIZE, len(uncached_keys))
+        if done % (CHUNK_SIZE * 5) == 0 or done == len(uncached_keys):
+            print(f"Tiến độ {pkg_name}: {done}/{len(uncached_keys)}")
 
     out_root = ET.Element("MIUI_Theme_Values")
     for name, clean_text in parsed_items:
@@ -138,8 +195,6 @@ def process_package(pkg_name, input_xml, cache):
 
     ET.indent(out_root, space="    ")
     ET.ElementTree(out_root).write(out_xml_path, encoding="utf-8", xml_declaration=True)
-
-    # Kiểm tra cú pháp XML trước khi đóng gói
     ET.parse(out_xml_path)
     print(f"Đã xuất hợp lệ: {out_xml_path}")
 
